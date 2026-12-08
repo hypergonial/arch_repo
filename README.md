@@ -16,6 +16,14 @@ Server = https://arch.hypergonial.com/repo
 > [!NOTE]
 > `https://arch.hypergonial.com/repo` is actually just a redirect for `https://github.com/hypergonial/arch_repo/releases/download/current`, both work as the server URL.
 
+## Retired packages
+
+| Package | Replaced by |
+| --- | --- |
+| `opencloud-desktop-bin` | [`extra/opencloud-desktop`](https://packages.archlinux.org/extra/x86_64/opencloud-desktop) |
+
+Retired packages are not simply deleted: each one is replaced by a small file-less `*-transition` package that declares `replaces=('<retired>')` and `depends=('<replacement>')`. A normal `pacman -Syu` then swaps them over on its own, so nobody is left with a package that silently stops receiving updates. See [`opencloud-desktop-transition`](./opencloud-desktop-transition) for an example.
+
 ## Adding packages
 
 Any top-level directory with a `PKGBUILD` and `PKGUPDATE` file is considered a package. The `PKGBUILD` file should be a valid [PKGBUILD](https://wiki.archlinux.org/title/PKGBUILD), the `PKGUPDATE` file is bespoke to this repository and is used to determine how to check for new versions of the package.

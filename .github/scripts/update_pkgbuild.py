@@ -31,8 +31,34 @@ def update_versions(package: str, version: str, pkgrel: int):
         f.writelines(pkgbuild)
 
 
+def has_sources(package: str) -> bool:
+    """Return whether the PKGBUILD in the given directory declares any sources.
+
+    `updpkgsums` errors out on a PKGBUILD without a `source` array, so packages
+    that ship nothing (e.g. transition/meta packages) have to be skipped.
+    `makepkg --printsrcinfo` is used to read the array, since it handles the
+    multi-line form and any variable expansion. If it cannot be introspected,
+    assume there are sources so the previous behaviour is kept.
+    """
+
+    res = subprocess.run(
+        ["makepkg", "--printsrcinfo"], cwd=package, capture_output=True, text=True
+    )
+
+    if res.returncode != 0:
+        return True
+
+    return any(
+        line.split("=", 1)[0].strip() == "source" for line in res.stdout.splitlines()
+    )
+
+
 def run_updpkgsums(package: str):
     """Run updpkgsums in the given package directory to recalculate the sha256sums array based on the source array."""
+
+    if not has_sources(package):
+        print(f"No sources declared in {package}, skipping updpkgsums")
+        return
 
     res = subprocess.run(["updpkgsums"], cwd=package, capture_output=True, text=True)
 
