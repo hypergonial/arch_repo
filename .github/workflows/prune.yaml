@@ -1,0 +1,171 @@
+name: Prune package from repository
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Package name(s) to remove, separated by spaces or commas"
+        required: true
+        type: string
+      dry_run:
+        description: "Compute the result but do not publish anything"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  REPO_RELEASE_NAME: "current"
+  REPO_FILENAME: "hypergonial"
+  REPO_URL: "https://github.com/hypergonial/arch_repo/releases/download/current"
+
+concurrency:
+  group: "update-packages"
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune packages
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    permissions:
+      contents: write
+    steps:
+      - name: Update system
+        run: |
+          pacman-key --init
+          pacman -Syu --noconfirm
+
+      - name: Install tools
+        run: |
+          pacman -Sy --noconfirm --needed git tar zstd curl python jq github-cli
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: repo
+
+      - name: Normalise package list
+        id: list
+        shell: bash
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Dry run: nothing will be published"
+          else
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "$PACKAGES" | tr ',' ' ' | xargs -r -n1 > packages.txt
+
+          if [ ! -s packages.txt ]; then
+            echo "::error::No packages given"
+            exit 1
+          fi
+
+          # Names must be safe to use in grep patterns and with repo-remove.
+          if grep -qvE '^[A-Za-z0-9._+-]+$' packages.txt; then
+            echo "::error::Invalid package name(s):"
+            grep -vE '^[A-Za-z0-9._+-]+$' packages.txt
+            exit 1
+          fi
+
+          echo "Removing:"
+          sed 's/^/  - /' packages.txt
+
+      - name: Show repository before
+        shell: bash
+        run: |
+          curl -sfL -o before.db "${{ env.REPO_URL }}/${{ env.REPO_FILENAME }}.db"
+          echo "Currently published:"
+          tar tf before.db | grep -o '^[^/]*' | sort -u | sed 's/^/  - /'
+
+      - name: Prune packages
+        shell: bash
+        run: |
+          # Writes four mutually consistent db assets plus removed_assets.txt
+          # into $GITHUB_WORKSPACE/pruned. See the script header for why all
+          # four assets matter.
+          cd repo
+          # Unquoted on purpose: one argument per package name. Names are
+          # validated above, so neither word splitting nor globbing can bite.
+          WORKDIR="$GITHUB_WORKSPACE/pruned" .github/scripts/prune_repo.sh $(< ../packages.txt)
+
+      - name: Publish repository files
+        if: ${{ steps.list.outputs.dry_run != 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd pruned
+
+          for asset in "${REPO_FILENAME}.db" "${REPO_FILENAME}.db.tar.zst" \
+                       "${REPO_FILENAME}.files" "${REPO_FILENAME}.files.tar.zst"; do
+            if [ -f "$asset" ]; then
+              gh release upload "${{ env.REPO_RELEASE_NAME }}" "$asset" \
+                --repo "${{ github.repository }}" --clobber
+              echo "Published $asset"
+            fi
+          done
+
+      - name: Delete orphaned package archives
+        if: ${{ steps.list.outputs.dry_run != 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s pruned/removed_assets.txt ] || {
+            echo "No package archives to delete"
+            exit 0
+          }
+
+          assets=$(gh release view "${{ env.REPO_RELEASE_NAME }}" --repo "${{ github.repository }}" \
+            --json assets --jq '.assets[].name')
+
+          while read -r asset; do
+            [ -z "$asset" ] && continue
+            if echo "$assets" | grep -qx "$asset"; then
+              echo "Deleting release asset: $asset"
+              gh release delete-asset "${{ env.REPO_RELEASE_NAME }}" "$asset" \
+                --repo "${{ github.repository }}" --yes
+            else
+              echo "Already gone: $asset"
+            fi
+          done <pruned/removed_assets.txt
+
+      - name: Verify published repository
+        if: ${{ steps.list.outputs.dry_run != 'true' }}
+        shell: bash
+        run: |
+          # A query string busts the CDN cache without changing which asset
+          # GitHub serves, so this checks the upload and not a cached copy.
+          bust="?verify=${{ github.run_id }}-${{ github.run_attempt }}"
+          fail=0
+
+          for asset in "${{ env.REPO_FILENAME }}.db" "${{ env.REPO_FILENAME }}.db.tar.zst" \
+                       "${{ env.REPO_FILENAME }}.files" "${{ env.REPO_FILENAME }}.files.tar.zst"; do
+            curl -sfL -o "verify-$asset" "${{ env.REPO_URL }}/$asset$bust"
+            echo "  $asset: $(tar tf "verify-$asset" | grep -o '^[^/]*' | sort -u | tr '\n' ' ')"
+          done
+
+          # The .db is what pacman actually downloads, so it must not be stale.
+          cmp -s "verify-${{ env.REPO_FILENAME }}.db" "verify-${{ env.REPO_FILENAME }}.db.tar.zst" || {
+            echo "::error::${{ env.REPO_FILENAME }}.db and .db.tar.zst differ after publishing"
+            fail=1
+          }
+
+          while read -r pkg; do
+            [ -z "$pkg" ] && continue
+            if tar tf "verify-${{ env.REPO_FILENAME }}.db" | grep -q "^${pkg}-"; then
+              echo "::error::${pkg} is still published"
+              fail=1
+            fi
+          done <packages.txt
+
+          if [ "$fail" -eq 0 ]; then
+            echo "Repository is consistent and the package(s) are gone."
+          fi
+          exit "$fail"
