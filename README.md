@@ -27,4 +27,4 @@ An example package is provided in the [`example`](./example) directory as a temp
 
 ## Removing packages
 
-Delete the package directory and commit the change. TThen, run the prune workflow to remove the package from the repository.
+Delete the package directory and commit the change. Then, run the prune workflow to remove the package from the repository.
